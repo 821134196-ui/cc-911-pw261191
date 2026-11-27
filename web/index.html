@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>多 Worker 训练模拟器 · 分片屏障与检查点回滚</title>
+<style>
+  :root {
+    --bg: #0f1420;
+    --panel: #171e2e;
+    --panel2: #1d2639;
+    --line: #2a3550;
+    --text: #e6ebf5;
+    --muted: #8a97b1;
+    --accent: #5b8def;
+    --green: #3fbf7f;
+    --red: #e5636e;
+    --amber: #e8a94d;
+    --purple: #9d7bed;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    padding: 18px 24px 14px; border-bottom: 1px solid var(--line);
+    display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+  }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  main { padding: 20px 24px 60px; max-width: 1280px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; }
+  .grid.cols-2 { grid-template-columns: 1fr 1fr; }
+  @media (max-width: 980px) { .grid.cols-2 { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  section > h2 { margin: 0 0 12px; font-size: 14px; color: var(--muted); font-weight: 600; letter-spacing: .04em; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { border-color: var(--red); color: #ffb3ba; }
+  button.warn { border-color: var(--amber); color: #f3cf97; }
+  button.good { border-color: var(--green); color: #9fe3c0; }
+  .badge {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; border: 1px solid var(--line);
+  }
+  .badge.idle { color: var(--muted); }
+  .badge.collecting { color: #9cc0ff; border-color: var(--accent); }
+  .badge.published_gap { color: #9fe3c0; border-color: var(--green); }
+  .badge.done { color: #9fe3c0; border-color: var(--green); background: rgba(63,191,127,.12); }
+  .badge.failed { color: #ffb3ba; border-color: var(--red); }
+  .kv { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
+  .kv b { color: var(--text); font-family: var(--mono); font-weight: 600; }
+  .barrier { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; }
+  .dots { display: flex; gap: 8px; }
+  .dot {
+    width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 12px; border: 1px solid var(--line); background: var(--panel2);
+  }
+  .dot.ok { background: rgba(63,191,127,.15); border-color: var(--green); color: #9fe3c0; }
+  .dot.paused { background: rgba(232,169,77,.15); border-color: var(--amber); color: #f3cf97; }
+  .dot.wait { color: var(--muted); }
+  .workers { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .worker { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .worker.paused { border-color: var(--amber); }
+  .worker h3 { margin: 0 0 8px; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+  .tag { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.paused { color: #f3cf97; border-color: var(--amber); }
+  .tag.running { color: #9cc0ff; border-color: var(--accent); }
+  .tag.done { color: #9fe3c0; border-color: var(--green); }
+  .row-cells { display: flex; gap: 3px; margin: 8px 0 4px; flex-wrap: wrap; }
+  .cell {
+    width: 22px; height: 22px; border-radius: 5px; font-size: 10px; display: grid; place-items: center;
+    background: #24304a; color: var(--muted); font-family: var(--mono); border: 1px solid transparent;
+  }
+  .cell.consumed { background: rgba(91,141,239,.35); color: #cdddff; }
+  .cell.next { background: var(--purple); color: #fff; border-color: #c3b1f5; }
+  .cell.local-pause { outline: 2px solid var(--amber); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .worker .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .worker .btns button { padding: 5px 9px; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num, th.num { font-family: var(--mono); text-align: right; }
+  .cp { border-left: 3px solid var(--green); padding: 10px 12px; background: var(--panel2); border-radius: 8px; margin-bottom: 10px; }
+  .cp.rollback { border-left-color: var(--red); }
+  .cp h4 { margin: 0 0 6px; font-size: 13px; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; }
+  .pill.green { background: rgba(63,191,127,.15); color: #9fe3c0; }
+  .pill.red { background: rgba(229,99,110,.15); color: #ffb3ba; }
+  .log { max-height: 260px; overflow-y: auto; font-family: var(--mono); font-size: 12px; }
+  .log .line { padding: 3px 6px; border-bottom: 1px dashed #232d44; display: flex; gap: 10px; }
+  .log .t { color: var(--muted); white-space: nowrap; }
+  .log .k { width: 72px; flex-shrink: 0; font-weight: 600; }
+  .k-publish, .k-done { color: var(--green); }
+  .k-rollback { color: var(--red); }
+  .k-pause { color: var(--amber); }
+  .k-resume, .k-arm { color: var(--purple); }
+  .k-step, .k-shard { color: var(--accent); }
+  .verdict { padding: 12px 14px; border-radius: 10px; font-weight: 600; }
+  .verdict.ok { background: rgba(63,191,127,.12); border: 1px solid var(--green); color: #9fe3c0; }
+  .verdict.wait { background: var(--panel2); border: 1px solid var(--line); color: var(--muted); }
+  .verdict.bad { background: rgba(229,99,110,.12); border: 1px solid var(--red); color: #ffb3ba; }
+  .diff-good { color: var(--green); }
+  .diff-bad { color: var(--red); }
+  .scenario { display: flex; gap: 10px; flex-wrap: wrap; }
+  select {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 8px; font-size: 13px;
+  }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>多 Worker 训练模拟器</h1>
+    <div class="sub">分片屏障 · 检查点原子公布 · 缺片回滚到上一完整版本 · 暂停/恢复对照</div>
+  </div>
+  <div class="spacer"></div>
+  <span class="kv">阶段 <span id="phaseBadge" class="badge idle">—</span></span>
+  <span class="kv">进度 <b id="stepProgress">0/0</b></span>
+  <span class="kv">当前版本 <b id="latestVersion">v0</b></span>
+  <span class="kv">时间倍率
+    <select id="timeScale">
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="4">4x</option>
+    </select>
+  </span>
+  <button class="primary" id="btnStart">启动训练</button>
+  <button class="danger" id="btnAbort">中止当前步（模拟故障）</button>
+  <button id="btnReset">重置</button>
+</header>
+
+<main class="grid cols-2">
+  <section style="grid-column: 1 / -1;">
+    <h2>快速场景</h2>
+    <div class="scenario">
+      <button class="warn" id="scnPre">场景 A：预置 worker 2 在【发布前】暂停 → 缺片 → 整步回滚 → 恢复后重试</button>
+      <button class="good" id="scnPost">场景 B：预置 worker 1 在【发布后】暂停 → 屏障已通过 → 恢复后从下一数据位置继续</button>
+    </div>
+    <div class="hint">也可以在训练进行中直接操作下方 worker 卡片上的按钮。所有暂停都可以点“恢复”继续。</div>
+  </section>
+
+  <section style="grid-column: 1 / -1;">
+    <h2>分片屏障（当前步）</h2>
+    <div class="barrier">
+      <span class="kv">已收分片 <b id="collected">0/0</b></span>
+      <span class="kv">剩余时间 <b id="deadline">—</b></span>
+      <div class="dots" id="barrierDots"></div>
+      <span class="kv" id="barrierMsg"></span>
+    </div>
+  </section>
+
+  <section style="grid-column: 1 / -1;">
+    <h2>Worker 状态（每格 = 一个数据行；紫色为下一个待训练位置）</h2>
+    <div class="workers" id="workers"></div>
+  </section>
+
+  <section>
+    <h2>检查点时间线（只有全部分片就绪才会出现新版本）</h2>
+    <div id="checkpoints"></div>
+  </section>
+
+  <section>
+    <h2>恢复训练对照：数据位置 &amp; 最终权重（基准 = 无故障参考训练）</h2>
+    <div id="verdict" class="verdict wait">训练尚未完成</div>
+    <div style="height: 12px"></div>
+    <table>
+      <thead><tr><th>项目</th><th class="num">当前实际</th><th class="num">参考基准</th><th class="num">差异</th></tr></thead>
+      <tbody id="compareBody"></tbody>
+    </table>
+    <div class="hint">参考训练是同样数据、同样超参、无任何暂停/回滚单线程跑一遍的结果。回滚只丢弃不完整的步，重试成功后最终权重与数据位置必须与基准完全一致。</div>
+  </section>
+
+  <section style="grid-column: 1 / -1;">
+    <h2>事件日志</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) alert(data.error || "操作失败");
+  if (data.phase !== undefined) { state = data; render(); }
+  return data;
+}
+
+const PHASE_TEXT = {
+  idle: "等待下一步", collecting: "收分片中", published_gap: "检查点已公布",
+  done: "训练完成", failed: "失败",
+};
+
+function fmtArr(a, d = 4) { return "[" + a.map(v => (typeof v === "number" ? v.toFixed(d) : v)).join(", ") + "]"; }
+
+function render() {
+  if (!state) return;
+  $("phaseBadge").textContent = PHASE_TEXT[state.phase] || state.phase;
+  $("phaseBadge").className = "badge " + state.phase;
+  $("stepProgress").textContent = `${Math.min(state.current_step + (state.phase === "done" ? 0 : 1), state.total_steps)}/${state.total_steps}`;
+  $("latestVersion").textContent = "v" + state.latest_version;
+  $("collected").textContent = `${state.collected}/${state.num_workers}`;
+  $("deadline").textContent = state.deadline_in === null ? "—" : state.deadline_in.toFixed(1) + "s";
+
+  // 屏障圆点
+  $("barrierDots").innerHTML = state.workers.map(w => {
+    const cls = w.shard_submitted ? "ok" : (w.paused ? "paused" : "wait");
+    const mark = w.shard_submitted ? "✓" : (w.paused ? "⏸" : "…");
+    return `<div class="dot ${cls}" title="worker ${w.worker_id}">${mark}</div>`;
+  }).join("");
+  const missing = state.workers.filter(w => !w.shard_submitted && state.phase === "collecting").map(w => w.worker_id);
+  $("barrierMsg").textContent = state.phase === "collecting"
+    ? (missing.length ? `等待 worker ${missing.join(", ")} 的分片；缺一片即回滚到 v${state.latest_version}` : "分片已齐，即将公布…")
+    : (state.phase === "published_gap" ? "屏障通过，检查点已原子公布" : "");
+
+  renderWorkers();
+  renderCheckpoints();
+  renderCompare();
+  renderLog();
+}
+
+function renderWorkers() {
+  const running = state.phase === "collecting" || state.phase === "published_gap" || state.phase === "idle";
+  $("workers").innerHTML = state.workers.map(w => {
+    const cells = [];
+    for (let i = 0; i < w.total_rows; i++) {
+      let cls = "cell";
+      if (i < w.cursor) cls += " consumed";
+      if (i === w.cursor && w.cursor < w.total_rows) cls += " next";
+      cells.push(`<div class="${cls}" title="数据行 ${i}">${i}</div>`);
+    }
+    const tag = w.paused
+      ? `<span class="tag paused">已暂停</span>`
+      : (w.cursor >= w.total_rows ? `<span class="tag done">数据耗尽</span>` : `<span class="tag running">运行中</span>`);
+    const shardInfo = w.shard
+      ? `本步分片：行 ${w.shard.range[0]}–${w.shard.range[1] - 1}，loss=${w.shard.loss.toFixed(4)}`
+      : (state.phase === "collecting" ? "本步尚未提交分片" : "无进行中的分片");
+    return `
+    <div class="worker ${w.paused ? "paused" : ""}">
+      <h3>worker ${w.worker_id} ${tag}</h3>
+      <div class="muted mono">数据位置 cursor=${w.cursor}/${w.total_rows}（剩余 ${w.remaining} 行）</div>
+      <div class="row-cells">${cells.join("")}</div>
+      <div class="muted mono" style="margin-top:6px">权重 w=${fmtArr(w.weights)}</div>
+      <div class="muted mono">偏置 b=${w.bias.toFixed(4)}　${shardInfo}</div>
+      <div class="btns">
+        <button class="warn" ${w.paused ? "disabled" : ""} onclick="api('/api/pause',{worker_id:${w.worker_id}})">暂停</button>
+        <button class="good" ${!w.paused ? "disabled" : ""} onclick="api('/api/resume',{worker_id:${w.worker_id}})">恢复</button>
+        <button class="warn" onclick="api('/api/arm',{worker_id:${w.worker_id},when:'before'})">预置：发布前暂停</button>
+        <button class="good" onclick="api('/api/arm',{worker_id:${w.worker_id},when:'after'})">预置：发布后暂停</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderCheckpoints() {
+  const cps = [...state.checkpoints].reverse();
+  let html = cps.map(cp => `
+    <div class="cp">
+      <h4>检查点 v${cp.version} <span class="pill green">完整版本</span>
+        <span class="muted" style="font-weight:400">第 ${cp.step} 步后 · 全 ${state.num_workers} 片就绪</span></h4>
+      <div class="mono muted">w=${fmtArr(cp.weights)}　b=${cp.bias.toFixed(4)}</div>
+      <div class="mono muted">各 worker 数据位置：${state.workers.map(w => `w${w.worker_id}=${cp.cursors[w.worker_id]}`).join("，")}</div>
+    </div>`).join("");
+  const rbs = [...state.rollback_log].reverse();
+  html += rbs.map(rb => `
+    <div class="cp rollback">
+      <h4>↩ 回滚事件 <span class="pill red">第 ${rb.at_step} 步丢弃</span>
+        <span class="muted" style="font-weight:400">原因：${rb.reason === "manual_abort" ? "手动中止" : "收集超时"} ·
+        缺少 worker [${rb.missing_workers.join(", ")}] · 已退回 v${rb.restored_version}</span></h4>
+      <div class="mono muted">仅收到 worker [${rb.received_shards.join(", ")}] 的分片；这些分片连同数据位置推进一并撤销，从 v${rb.restored_version} 重试该步。</div>
+    </div>`).join("");
+  $("checkpoints").innerHTML = html || `<div class="muted">暂无检查点（v0 为初始完整版本）</div>`;
+}
+
+function renderCompare() {
+  const ref = state.reference;
+  const cp = state.checkpoints[state.checkpoints.length - 1];
+  const expectedCursor = Math.min(cp.step * state.batch_size, state.workers[0]?.total_rows ?? 0);
+  const rows = [];
+  state.workers.forEach(w => {
+    const cur = w.cursor, exp = Math.min(cp.step * state.batch_size, w.total_rows);
+    const ok = cur === exp;
+    rows.push(`<tr><td>worker ${w.worker_id} 数据位置</td><td class="num">${cur}</td><td class="num">${exp} <span class="muted">(当前步应到)</span></td>
+      <td class="num ${ok ? "diff-good" : "diff-bad"}">${ok ? "✓ 一致" : (cur - exp + " 行")}</td></tr>`);
+  });
+  const curW = state.workers[0]?.weights ?? [];
+  curW.forEach((v, j) => {
+    const d = v - ref.weights[j];
+    const ok = Math.abs(d) < 1e-6;
+    rows.push(`<tr><td>权重 w[${j}]</td><td class="num">${v.toFixed(6)}</td><td class="num">${ref.weights[j].toFixed(6)}</td>
+      <td class="num ${ok ? "diff-good" : "diff-bad"}">${ok ? "✓" : (d >= 0 ? "+" : "") + d.toFixed(6)}</td></tr>`);
+  });
+  const curB = state.workers[0]?.bias ?? 0;
+  const dB = curB - ref.bias;
+  rows.push(`<tr><td>偏置 b</td><td class="num">${curB.toFixed(6)}</td><td class="num">${ref.bias.toFixed(6)}</td>
+    <td class="num ${Math.abs(dB) < 1e-6 ? "diff-good" : "diff-bad"}">${Math.abs(dB) < 1e-6 ? "✓" : dB.toFixed(6)}</td></tr>`);
+  state.workers.forEach(w => {
+    const finalExp = ref.cursors[w.worker_id];
+    const ok = w.cursor === finalExp || state.phase !== "done";
+    rows.push(`<tr><td>worker ${w.worker_id} 最终位置(参考)</td><td class="num">${w.cursor}</td><td class="num">${finalExp}</td>
+      <td class="num ${ok ? "diff-good" : "diff-bad"}">${w.cursor === finalExp ? "✓" : "差 " + (finalExp - w.cursor) + " 行"}</td></tr>`);
+  });
+  $("compareBody").innerHTML = rows.join("");
+
+  const v = $("verdict");
+  if (state.phase === "done") {
+    if (state.matches_reference) {
+      v.className = "verdict ok";
+      v.textContent = `✔ 训练完成：经历 ${state.rollback_log.length} 次回滚后，最终权重与数据位置和无故障参考训练完全一致（loss=${state.current_loss}）`;
+    } else {
+      v.className = "verdict bad";
+      v.textContent = "✘ 最终结果与参考训练不一致（不应发生）";
+    }
+  } else if (state.rollback_log.length) {
+    v.className = "verdict wait";
+    v.textContent = `已发生 ${state.rollback_log.length} 次回滚，训练继续中…回滚的步将从上个完整版本重试，不影响最终结果`;
+  } else {
+    v.className = "verdict wait";
+    v.textContent = "训练进行中，完成后自动与参考基准比对";
+  }
+}
+
+function renderLog() {
+  $("log").innerHTML = state.events.slice().reverse().map(e => `
+    <div class="line">
+      <span class="t">${e.t.toFixed(2)}s</span>
+      <span class="k k-${e.kind}">${e.kind}</span>
+      <span>${e.message}</span>
+    </div>`).join("");
+}
+
+// 控件
+$("btnStart").onclick = () => api("/api/start", {});
+$("btnReset").onclick = () => api("/api/reset", {});
+$("btnAbort").onclick = () => api("/api/abort", {});
+$("timeScale").onchange = (e) => api("/api/scale", { scale: parseFloat(e.target.value) });
+$("scnPre").onclick = async () => {
+  await api("/api/reset", {});
+  await api("/api/arm", { worker_id: 2, when: "before" });
+  await api("/api/start", {});
+};
+$("scnPost").onclick = async () => {
+  await api("/api/reset", {});
+  await api("/api/arm", { worker_id: 1, when: "after" });
+  await api("/api/start", {});
+};
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state");
+    state = await r.json();
+    render();
+  } catch (_) { /* 轮询期间忽略网络抖动 */ }
+}
+poll();
+setInterval(poll, 500);
+</script>
+</body>
+</html>
